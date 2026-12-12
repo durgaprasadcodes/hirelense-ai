@@ -1,17 +1,14 @@
-
 import os
 import json
 import uuid
 import logging
 
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path as FilePath
 
 import pymupdf
-
 from dotenv import load_dotenv
 from sqlalchemy.orm import Session
-
 from fastapi import (
     UploadFile,
     File,
@@ -22,47 +19,40 @@ from fastapi import (
     Depends,
     Query,
 )
-
 from langchain_groq import ChatGroq
 
 from database import get_db
 from schemas.schema import Resume
 from models.model import Resumes, Users
-from config import limiter, SYSTEM_PROMPT, supabase
+from config import limiter, SYSTEM_PROMPT
 from tokens.get_user_info import get_user_info
 
 
 # ============================================================
-# 1. CONFIGURATION
+# Configuration
 # ============================================================
 
 load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-MAX_FILE_SIZE = 10 * 1024 * 1024
-
-BUCKET_NAME = "resumes"
-
-
-# ============================================================
-# 2. LOGGING CONFIGURATION
-# ============================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format=(
-        "%(asctime)s | %(levelname)s | "
-        "%(name)s | %(message)s"
-    ),
-)
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 logger = logging.getLogger("hirelense.resume")
 
+# Configure basic logging only if the application has not
+# already configured logging (for example, through Uvicorn).
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY is not configured")
+
 
 # ============================================================
-# 3. LLM CONFIGURATION
+# Groq client and router
 # ============================================================
 
 LLM = ChatGroq(
@@ -72,11 +62,6 @@ LLM = ChatGroq(
     api_key=GROQ_API_KEY,
 )
 
-
-# ============================================================
-# 4. ROUTER
-# ============================================================
-
 agent_router = APIRouter(
     tags=["Hirelense Resume Parser"],
     prefix="/hirelense",
@@ -84,41 +69,33 @@ agent_router = APIRouter(
 
 
 # ============================================================
-# 5. PDF TEXT EXTRACTION
+# PDF text extraction
 # ============================================================
 
 def get_text(file_bytes: bytes) -> str:
+    """Extract selectable text from PDF bytes without saving the PDF."""
 
     logger.info("PDF extraction started")
-
     doc = None
 
     try:
-        doc = pymupdf.open(
-            stream=file_bytes,
-            filetype="pdf",
-        )
+        doc = pymupdf.open(stream=file_bytes, filetype="pdf")
 
-        logger.info(
-            "PDF opened successfully | Pages: %s",
-            len(doc),
-        )
+        logger.info("PDF opened successfully | Pages: %s", len(doc))
 
-        text_parts = []
+        page_texts = []
 
         for page_number, page in enumerate(doc, start=1):
-
-            page_text = page.get_text("text")
-
-            text_parts.append(page_text)
+            text = page.get_text("text")
+            page_texts.append(text)
 
             logger.debug(
-                "Extracted page %s | Characters: %s",
+                "PDF page extracted | Page: %s | Characters: %s",
                 page_number,
-                len(page_text),
+                len(text),
             )
 
-        extracted_text = "\n".join(text_parts).strip()
+        extracted_text = "\n".join(page_texts).strip()
 
         logger.info(
             "PDF extraction completed | Total characters: %s",
@@ -129,8 +106,8 @@ def get_text(file_bytes: bytes) -> str:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "No extractable text found in this PDF. "
-                    "The document may be scanned or image-based."
+                    "No selectable text was found in this PDF. "
+                    "It may be scanned or image-based."
                 ),
             )
 
@@ -138,18 +115,16 @@ def get_text(file_bytes: bytes) -> str:
 
     except HTTPException:
         raise
-
     except Exception:
-        logger.exception("PDF EXTRACTION FAILED")
+        logger.exception("PDF extraction failed")
         raise
-
     finally:
         if doc is not None:
             doc.close()
 
 
 # ============================================================
-# 6. GROQ RESUME ANALYSIS
+# Resume analysis using Groq
 # ============================================================
 
 def analyze_resume_vs_jd_groq(
@@ -157,28 +132,25 @@ def analyze_resume_vs_jd_groq(
     resume_text: str,
     jd_text: str,
 ) -> dict:
+    """Analyze resume against the job description and return JSON data."""
 
     logger.info("Groq resume analysis started")
 
+    system_prompt = (
+        SYSTEM_PROMPT
+        + "\n\nReturn ONLY a JSON object matching this JSON schema:\n"
+        + json.dumps(Resume.model_json_schema())
+    )
+
+    messages = [
+        ("system", system_prompt),
+        (
+            "human",
+            f"JOB DESCRIPTION:\n{jd_text}\n\nRESUME TEXT:\n{resume_text}",
+        ),
+    ]
+
     try:
-
-        system_prompt = SYSTEM_PROMPT
-
-        system_prompt += (
-            "\n\nReturn ONLY a JSON object matching "
-            "this JSON schema:\n"
-            + json.dumps(Resume.model_json_schema())
-        )
-
-        messages = [
-            ("system", system_prompt),
-            (
-                "human",
-                f"JOB DESCRIPTION:\n{jd_text}\n\n"
-                f"RESUME TEXT:\n{resume_text}",
-            ),
-        ]
-
         logger.info(
             "Sending request to Groq | Resume characters: %s | JD characters: %s",
             len(resume_text),
@@ -189,26 +161,23 @@ def analyze_resume_vs_jd_groq(
 
         logger.info("Groq response received successfully")
 
-        # Ensure we return a JSON-compatible dictionary.
         if isinstance(result, Resume):
             parsed_result = result
-
         else:
             parsed_result = Resume.model_validate(result)
 
         result_dict = parsed_result.model_dump(mode="json")
 
         logger.info("Structured resume output validated successfully")
-
         return result_dict
 
     except Exception:
-        logger.exception("GROQ RESUME ANALYSIS FAILED")
+        logger.exception("Groq resume analysis failed")
         raise
 
 
 # ============================================================
-# 7. RESUME UPLOAD AND ANALYSIS ENDPOINT
+# Upload and analyze resume
 # ============================================================
 
 @agent_router.post("/upload_resume")
@@ -221,9 +190,7 @@ async def upload_resume(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_user_info),
 ):
-
     request_id = uuid.uuid4().hex[:12]
-
     stage = "INITIALIZATION"
 
     logger.info(
@@ -232,15 +199,10 @@ async def upload_resume(
         request.url.path,
     )
 
-    storage_path = None
-    file_bytes = None
-
     try:
-
         # ----------------------------------------------------
-        # STEP 1: AUTHENTICATION
+        # 1. Authenticate and verify the user
         # ----------------------------------------------------
-
         stage = "AUTHENTICATION"
 
         logger.info("[%s] Checking authenticated user", request_id)
@@ -251,9 +213,7 @@ async def upload_resume(
                 detail="Authentication required",
             )
 
-        authenticated_user_id = uuid.UUID(
-            str(current_user["id"])
-        )
+        authenticated_user_id = uuid.UUID(str(current_user["id"]))
 
         if user_id != authenticated_user_id:
             raise HTTPException(
@@ -261,22 +221,17 @@ async def upload_resume(
                 detail="User ID does not match authenticated user",
             )
 
-        # Always use the verified identity.
+        # Use the authenticated identity for database operations.
         user_uuid = authenticated_user_id
 
-        logger.info(
-            "[%s] Authentication successful",
-            request_id,
-        )
+        logger.info("[%s] Authentication successful", request_id)
 
         # ----------------------------------------------------
-        # STEP 2: JOB DESCRIPTION VALIDATION
+        # 2. Validate job description
         # ----------------------------------------------------
-
         stage = "JOB_DESCRIPTION_VALIDATION"
 
         if not jd.strip():
-
             raise HTTPException(
                 status_code=400,
                 detail="Job description is required",
@@ -285,43 +240,44 @@ async def upload_resume(
         logger.info(
             "[%s] Job description validated | Characters: %s",
             request_id,
-            len(jd),
+            len(jd.strip()),
         )
 
         # ----------------------------------------------------
-        # STEP 3: FILE VALIDATION
+        # 3. Validate filename
         # ----------------------------------------------------
-
         stage = "FILE_VALIDATION"
 
-        filename = Path(file.filename or "").name
+        filename = FilePath(file.filename or "").name
 
-        extension = Path(filename).suffix.lower()
+        if not filename:
+            raise HTTPException(
+                status_code=400,
+                detail="Filename is required",
+            )
 
-        if extension != ".pdf":
-
+        if FilePath(filename).suffix.lower() != ".pdf":
             raise HTTPException(
                 status_code=400,
                 detail="Only PDF files are allowed",
             )
 
         logger.info(
-            "[%s] File accepted for validation | Filename: %s",
+            "[%s] File accepted | Filename: %s",
             request_id,
             filename,
         )
 
         # ----------------------------------------------------
-        # STEP 4: READ FILE
+        # 4. Read file with an actual size limit
         # ----------------------------------------------------
-
         stage = "FILE_READING"
 
         logger.info("[%s] Reading uploaded PDF", request_id)
 
-        # Read one extra byte to detect oversized uploads.
+        # Read one byte beyond the limit so oversized files are detected
+        # even if UploadFile.size is missing or unreliable.
         file_bytes = await file.read(MAX_FILE_SIZE + 1)
-
         actual_file_size = len(file_bytes)
 
         logger.info(
@@ -331,60 +287,45 @@ async def upload_resume(
         )
 
         if actual_file_size == 0:
-
             raise HTTPException(
                 status_code=400,
                 detail="Uploaded file is empty",
             )
 
         if actual_file_size > MAX_FILE_SIZE:
-
             raise HTTPException(
                 status_code=413,
                 detail="File size exceeds 10MB",
             )
 
         # ----------------------------------------------------
-        # STEP 5: PDF SIGNATURE VALIDATION
+        # 5. Validate PDF signature
         # ----------------------------------------------------
-
         stage = "PDF_SIGNATURE_VALIDATION"
 
         if not file_bytes.startswith(b"%PDF-"):
-
             raise HTTPException(
                 status_code=400,
-                detail="Invalid PDF file signature",
+                detail="Invalid PDF file",
             )
 
-        logger.info(
-            "[%s] PDF signature validated",
-            request_id,
-        )
+        logger.info("[%s] PDF signature validated", request_id)
 
         # ----------------------------------------------------
-        # STEP 6: EXTRACT PDF TEXT
+        # 6. Extract PDF text directly from memory
         # ----------------------------------------------------
-
         stage = "PDF_EXTRACTION"
 
         resume_text = get_text(file_bytes)
 
-        logger.info(
-            "[%s] PDF text extraction successful",
-            request_id,
-        )
+        logger.info("[%s] PDF text extraction successful", request_id)
 
         # ----------------------------------------------------
-        # STEP 7: GROQ ANALYSIS
+        # 7. Analyze resume using Groq
         # ----------------------------------------------------
-
         stage = "GROQ_ANALYSIS"
 
-        logger.info(
-            "[%s] Initializing structured Groq output",
-            request_id,
-        )
+        logger.info("[%s] Initializing structured Groq output", request_id)
 
         structured_llm = LLM.with_structured_output(Resume)
 
@@ -394,55 +335,14 @@ async def upload_resume(
             jd_text=jd.strip(),
         )
 
-        logger.info(
-            "[%s] Resume analysis completed successfully",
-            request_id,
-        )
+        logger.info("[%s] Resume analysis completed successfully", request_id)
 
         # ----------------------------------------------------
-        # STEP 8: SUPABASE STORAGE
+        # 8. Save only metadata in PostgreSQL
         # ----------------------------------------------------
-
-        stage = "SUPABASE_UPLOAD"
-
-        storage_path = (
-            f"{user_uuid}/{uuid.uuid4()}.pdf"
-        )
-
-        logger.info(
-            "[%s] Uploading PDF to Supabase | Bucket: %s",
-            request_id,
-            BUCKET_NAME,
-        )
-
-        upload_response = (
-            supabase.storage
-            .from_(BUCKET_NAME)
-            .upload(
-                path=storage_path,
-                file=file_bytes,
-                file_options={
-                    "content-type": "application/pdf",
-                    "upsert": False,
-                },
-            )
-        )
-
-        logger.info(
-            "[%s] Supabase upload completed",
-            request_id,
-        )
-
-        # ----------------------------------------------------
-        # STEP 9: DATABASE OPERATION
-        # ----------------------------------------------------
-
         stage = "DATABASE_OPERATION"
 
-        logger.info(
-            "[%s] Checking existing resume record",
-            request_id,
-        )
+        logger.info("[%s] Checking existing resume metadata", request_id)
 
         resume_record = (
             db.query(Resumes)
@@ -454,78 +354,57 @@ async def upload_resume(
         )
 
         if resume_record:
+            resume_record.uploaded_at = datetime.now(timezone.utc)
 
             logger.info(
-                "[%s] Existing resume record found; updating timestamp",
+                "[%s] Existing resume metadata found; timestamp updated",
                 request_id,
             )
-
-            resume_record.uploaded_at = datetime.now(
-                timezone.utc
-            )
-
         else:
-
-            logger.info(
-                "[%s] Creating new resume database record",
-                request_id,
-            )
-
             resume_record = Resumes(
                 resume_name=filename,
                 user_id=user_uuid,
             )
-
             db.add(resume_record)
 
-        # ----------------------------------------------------
-        # STEP 10: COMMIT TRANSACTION
-        # ----------------------------------------------------
+            logger.info(
+                "[%s] New resume metadata record created",
+                request_id,
+            )
 
+        # ----------------------------------------------------
+        # 9. Commit database transaction
+        # ----------------------------------------------------
         stage = "DATABASE_COMMIT"
 
-        logger.info(
-            "[%s] Committing database transaction",
-            request_id,
-        )
+        logger.info("[%s] Committing database transaction", request_id)
 
         db.commit()
-
         db.refresh(resume_record)
 
-        logger.info(
-            "[%s] Database transaction committed successfully",
-            request_id,
-        )
+        logger.info("[%s] Database commit successful", request_id)
 
         # ----------------------------------------------------
-        # STEP 11: SUCCESS RESPONSE
+        # 10. Return analysis to frontend
         # ----------------------------------------------------
-
         logger.info(
-            "[%s] RESUME PROCESSING COMPLETED SUCCESSFULLY",
+            "[%s] Resume processing completed successfully",
             request_id,
         )
 
         return {
             "success": True,
-            "message": "File uploaded and analyzed successfully",
+            "message": "Resume analyzed successfully",
             "filename": filename,
             "result": result,
-            "storage_path": storage_path,
             "request_id": request_id,
         }
 
-    # ========================================================
-    # ERROR HANDLING
-    # ========================================================
-
     except HTTPException as exc:
-
         db.rollback()
 
         logger.warning(
-            "[%s] HTTP ERROR | Stage: %s | Status: %s | Detail: %s",
+            "[%s] HTTP error | Stage: %s | Status: %s | Detail: %s",
             request_id,
             stage,
             exc.status_code,
@@ -535,10 +414,9 @@ async def upload_resume(
         raise
 
     except Exception as exc:
-
         db.rollback()
 
-        # This prints the COMPLETE Python traceback in Render.
+        # Logs the full traceback in Render.
         logger.exception(
             "[%s] RESUME PROCESSING FAILED | Stage: %s | Error: %s",
             request_id,
@@ -555,11 +433,8 @@ async def upload_resume(
         ) from exc
 
     finally:
-
-        # Close the uploaded file.
         try:
             await file.close()
-
         except Exception:
             logger.exception(
                 "[%s] Failed to close uploaded file",
@@ -568,7 +443,7 @@ async def upload_resume(
 
 
 # ============================================================
-# 8. GET USER RESUMES
+# Get uploaded resume metadata
 # ============================================================
 
 @agent_router.get("/get_resumes")
@@ -578,19 +453,15 @@ async def get_upload_resume(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_user_info),
 ):
-
     request_id = uuid.uuid4().hex[:12]
 
     try:
-
         logger.info(
-            "[%s] Fetching resumes for authenticated user",
+            "[%s] Fetching resume metadata for authenticated user",
             request_id,
         )
 
-        user_id = uuid.UUID(
-            str(current_user["id"])
-        )
+        user_id = uuid.UUID(str(current_user["id"]))
 
         user = (
             db.query(Users)
@@ -599,7 +470,6 @@ async def get_upload_resume(
         )
 
         if not user:
-
             raise HTTPException(
                 status_code=404,
                 detail="User not found",
@@ -621,7 +491,7 @@ async def get_upload_resume(
         )
 
         logger.info(
-            "[%s] Retrieved %s resumes successfully",
+            "[%s] Retrieved %s resume records",
             request_id,
             len(resumes),
         )
@@ -658,9 +528,10 @@ async def get_upload_resume(
         raise
 
     except Exception:
+        db.rollback()
 
         logger.exception(
-            "[%s] FAILED TO FETCH USER RESUMES",
+            "[%s] Failed to fetch user resumes",
             request_id,
         )
 
