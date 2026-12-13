@@ -407,10 +407,9 @@ VITE_API_URL=http://localhost:8000
 
 ## 🗺️ Roadmap & Future Improvements
 
-- [ ] **Interactive AI Resume Builder (`/build_resume`):** Real-time LaTeX and Markdown resume editor featuring live ATS score previews.
-- [ ] **SerpApi Live Job Aggregator:** Integration connecting evaluated resumes directly to active job postings on Google Jobs and LinkedIn.
-- [ ] **Semantic Vector Search (pgvector):** Embed candidate resumes and job descriptions using OpenAI / Gemini text embeddings to compute cosine similarity scores.
-- [ ] **Automated PDF Annotator:** Generate visual PDF previews with inline highlights marking keyword gaps and formatting warnings.
+-  **Interactive AI Resume Builder (`/build_resume`):** Real-time LaTeX and Markdown resume editor featuring live ATS score previews.
+-  **Semantic Vector Search (pgvector):** Embed candidate resumes and job descriptions using OpenAI / Gemini text embeddings to compute cosine similarity scores.
+-  **Automated PDF Annotator:** Generate visual PDF previews with inline highlights marking keyword gaps and formatting warnings.
 
 ---
 
@@ -423,11 +422,6 @@ Contributions are welcome! Please follow these steps:
 4. Push to the branch: `git push origin feature/AmazingFeature`.
 5. Open a Pull Request.
 
----
-
-## 📄 License
-
-Distributed under the **MIT License**. See `LICENSE` for more information.
 
 ---
 
